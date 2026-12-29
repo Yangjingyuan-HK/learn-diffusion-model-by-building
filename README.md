@@ -211,3 +211,179 @@ python scripts/export_comfy.py
 </p>
 
 ***
+
+# 3. TAESD
+
+在 Stable Diffusion 对应的 Latent Diffusion Models 论文中，作者提出了一个核心思想：**不要直接在高分辨率像素空间里做扩散去噪，而是先把图像压缩到低维潜空间，去噪完成后再解码回像素空间**。
+
+以本项目 `256 x 256` 的 RGB 人脸图为例：
+- 像素空间张量形状为 `[B, 3, 256, 256]`，单张图片包含 $3 \times 256 \times 256 = 196{,}608$ 个数值。
+- 经过 TAESD 8 倍空间压缩后，潜空间张量形状为 `[B, 4, 32, 32]`，单张图片仅包含 $4 \times 32 \times 32 = 4{,}096$ 个数值。
+
+数据量直接压缩了 **48 倍**。更重要的是，UNet 中自注意力的计算复杂度与空间像素数的平方成正比，将边长从 256 降到 32 后，单层注意力计算量可降低 $64^2 = 4096$ 倍。
+
+原版 SD1.5 使用的 KL-VAE 参数量高达约 83M，还包含概率采样与自注意力层，从零训练成本较高。本项目采用社区广泛使用的轻量替代结构 **TAESD**，即 Tiny AutoEncoder for Stable Diffusion，全网络由纯卷积残差块构成，参数量仅 2.45M，既方便单卡从零快速训练，又能被 ComfyUI 的 `Load VAE` 节点原生识别加载。
+
+## models/taesd.py
+
+### 3.1 conv3x3：基础二维卷积封装
+
+二维卷积输出特征图的空间尺寸公式为：
+
+$$
+H_{\text{out}} = \left\lfloor \frac{H_{\text{in}} + 2p - k}{s} \right\rfloor + 1, \quad W_{\text{out}} = \left\lfloor \frac{W_{\text{in}} + 2p - k}{s} \right\rfloor + 1
+$$
+
+#### 符号定义
+
+1. $H_{\text{in}}, W_{\text{in}}$：输入特征图的高和宽。
+2. $k$：卷积核尺寸 `kernel_size`，这里固定为 $3$。
+3. $p$：特征图四周补零圈数 `padding`，这里固定为 $1$。
+4. $s$：卷积核滑动步长 `stride`，默认为 $1$。
+
+代入 $k = 3, p = 1$ 可得两个高频场景：
+- 当步长 $s = 1$ 时，$H_{\text{out}} = H_{\text{in}}$，特征图尺寸**严格保持不变**，用于纯特征提取。
+- 当步长 $s = 2$ 且 $H_{\text{in}}$ 为偶数时，$H_{\text{out}} = H_{\text{in}} / 2$，刚好完成一次 **2 倍空间下采样**。
+
+#### 代码实现
+
+```python
+def conv3x3(in_channels: int, out_channels: int, **kwargs):
+    return nn.Conv2d(in_channels, out_channels, kernel_size=3, padding=1, **kwargs)
+```
+
+#### 代码解析
+
+```python
+nn.Conv2d(in_channels, out_channels, kernel_size=3, padding=1, **kwargs)
+```
+
+- `in_channels` 与 `out_channels`：指定输入与输出的通道数，输入张量形状为 `[B, in_channels, H, W]`，输出为 `[B, out_channels, H_out, W_out]`。其中 `B` 为 batch size，即每批图像数量。
+- `kernel_size=3, padding=1`：统一采用 $3 \times 3$ 卷积核配 1 圈补零，这是现代卷积网络最经典的配置，既能捕捉局部邻域纹理，又方便精确控制分辨率。
+- `**kwargs`：把调用方额外传入的关键字参数原样转发给 `nn.Conv2d`，例如编码器下采样时传入 `stride=2, bias=False`，解码器上采样后传入 `bias=False`。
+
+---
+
+### 3.2 Clamp：平滑软限幅
+
+$$
+\text{Clamp}(x) = 3 \cdot \tanh\!\left(\frac{x}{3}\right) = 3 \cdot \frac{e^{x/3} - e^{-x/3}}{e^{x/3} + e^{-x/3}}
+$$
+
+#### 数学解释
+
+TAESD 解码器的第一层就是 `Clamp`，它的职责是把送入解码器的潜变量数值平稳地限制在开区间 $(-3, 3)$ 内：
+
+1. **贴合标准正态分布区间**：潜变量在理想状态下服从标准正态分布 $\mathcal{N}(0, 1)$，约 99.7% 的正常数值都落在 $[-3, 3]$ 之内。
+2. **正常区间近似恒等**：根据泰勒展开，当 $|u|$ 较小时 $\tanh(u) \approx u$。因此当潜变量数值正常时，有 $3\tanh(x/3) \approx x$，几乎不会扭曲原有特征。
+3. **极端离群值平滑截断**：推理阶段 UNet 偶尔会在局部生成偏大的潜变量噪点，当 $|x| \gg 3$ 时输出平滑趋近于 $\pm 3$，避免解码画面出现刺眼色块或数值溢出。
+4. **为什么不用硬截断 `torch.clamp(x, -3, 3)`**：硬截断在 $|x| > 3$ 处导数直接为 $0$，反向传播时梯度会彻底断流。而软限幅对输入 $x$ 求导可得：
+
+$$
+\frac{d}{dx}\left(3 \cdot \tanh\!\left(\frac{x}{3}\right)\right) = 1 - \tanh^2\!\left(\frac{x}{3}\right) > 0
+$$
+
+它在整个实数域上处处平滑且导数恒正，极端值依然保留微弱梯度，训练更稳定。
+
+#### 代码实现
+
+```python
+class Clamp(nn.Module):
+    def forward(self, x):
+        return torch.tanh(x / 3.0) * 3.0
+```
+
+#### 代码解析
+
+```python
+return torch.tanh(x / 3.0) * 3.0
+```
+
+- 逐元素运算，不改变张量形状，输入 `[B, 4, 32, 32]`，输出仍为 `[B, 4, 32, 32]`。
+- 不含任何可学习参数，推理与训练行为完全一致。
+
+---
+
+### 3.3 Block：残差卷积块
+
+`Block` 是 TAESD 编解码器中重复堆叠的基本积木，灵感来自 ResNet 残差网络。与标准 ResNet 每个块 2 层卷积不同，TAESD 在主分支中连续堆叠了 **3 层 $3 \times 3$ 卷积**，单个块的感受野更大，同时配合跳跃连接缓解深层网络的梯度消失问题。
+
+$$
+\mathcal{F}(x) = \text{Conv}_3\Big(\text{ReLU}\big(\text{Conv}_2(\text{ReLU}(\text{Conv}_1(x)))\big)\Big)
+$$
+
+$$
+y = \text{ReLU}\big(\mathcal{F}(x) + \mathcal{S}(x)\big)
+$$
+
+#### 符号定义
+
+1. $x$：输入特征图，形状为 `[B, in_channels, H, W]`。
+2. $\mathcal{F}(x)$：主分支，由 3 层 $3 \times 3$ 卷积和 2 个 ReLU 激活组成，负责学习输入特征的残差修正量。
+3. $\mathcal{S}(x)$：跳跃连接分支。当输入与输出通道数相等时，$\mathcal{S}(x) = x$ 为恒等映射；当通道数不等时，$\mathcal{S}(x) = W_{1\times 1} * x$ 通过 $1 \times 1$ 卷积调整通道维度。
+4. $y$：主分支与跳跃分支逐元素相加后再经 ReLU 激活的输出，形状为 `[B, out_channels, H, W]`。
+
+#### 代码实现
+
+```python
+class Block(nn.Module):
+    def __init__(self, in_channels: int, out_channels: int):
+        super().__init__()
+        self.conv = nn.Sequential(
+            conv3x3(in_channels, out_channels),
+            nn.ReLU(),
+            conv3x3(out_channels, out_channels),
+            nn.ReLU(),
+            conv3x3(out_channels, out_channels),
+        )
+        self.skip = (
+            nn.Conv2d(in_channels, out_channels, kernel_size=1, bias=False)
+            if in_channels != out_channels
+            else nn.Identity()
+        )
+        self.fuse = nn.ReLU()
+
+    def forward(self, x):
+        return self.fuse(self.conv(x) + self.skip(x))
+```
+
+#### 代码解析
+
+```python
+self.conv = nn.Sequential(
+    conv3x3(in_channels, out_channels),
+    nn.ReLU(),
+    conv3x3(out_channels, out_channels),
+    nn.ReLU(),
+    conv3x3(out_channels, out_channels),
+)
+```
+
+- `nn.Sequential` 将 5 个子层按顺序封装成一个整体，前向传播时数据依次流过。
+- 第一层卷积负责把通道数从 `in_channels` 变换到 `out_channels`，后两层在 `out_channels` 维度上继续提炼空间特征。
+- **为什么最后一层 `conv3x3` 后面不立刻接 ReLU**：如果先过 ReLU，主分支输出全部变为非负数，只能对原特征做「正向叠加」而无法做「负向削减」。保留原始正负号与跳跃分支相加，再由 `self.fuse` 统一激活，表达能力更强。
+
+```python
+self.skip = (
+    nn.Conv2d(in_channels, out_channels, kernel_size=1, bias=False)
+    if in_channels != out_channels
+    else nn.Identity()
+)
+```
+
+- 残差相加要求两个张量形状完全一致。
+- 若通道数相同，使用 `nn.Identity()` 原样直通，零额外参数，零计算开销。
+- 若通道数不同，使用无偏置的 $1 \times 1$ 卷积在每个像素位置上做通道线性投影，高宽 $H, W$ 保持不变，仅把通道数对齐为 `out_channels`。在当前配置中，编解码器内部所有 `Block` 均为 `Block(64, 64)`，因此实际走的是恒等直通，保留该判断是为了严格对齐官方 TAESD 结构。
+
+#### 前向传播解析
+
+```python
+def forward(self, x):
+    return self.fuse(self.conv(x) + self.skip(x))
+```
+
+执行流程：
+1. 输入 `x` 形状为 `[B, C_in, H, W]`，同时送入主分支 `self.conv(x)` 与跳跃分支 `self.skip(x)`。
+2. 两条分支的输出形状均为 `[B, C_out, H, W]`，执行逐元素相加。
+3. 通过 `self.fuse`，即 `nn.ReLU()`，将负值置零后输出，形状保持 `[B, C_out, H, W]`。
+
