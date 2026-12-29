@@ -1,0 +1,6 @@
+torch
+pillow
+safetensors
+datasets
+pyarrow
+huggingface_hub
