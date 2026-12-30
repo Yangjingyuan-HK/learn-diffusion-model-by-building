@@ -417,3 +417,210 @@ def forward(self, x):
 2. 两条分支的输出形状均为 `[B, C_out, H, W]`，执行逐元素相加。
 3. 通过 `self.fuse`，即 `nn.ReLU()`，将负值置零后输出，形状保持 `[B, C_out, H, W]`。
 
+---
+
+### 3.4 build_taesd_encoder 与 build_taesd_decoder：对称编解码器
+
+这两个工厂函数用 `nn.Sequential` 把前面定义好的 `conv3x3`、`Clamp` 与 `Block` 组装成完整的编码器与解码器。
+
+#### 结构设计思路
+
+1. **对称的 8 倍空间缩放**：编码器连续做 3 次 2 倍下采样，总缩放倍率为 $2^3 = 8$，将 `256 x 256` 图像压缩到 `32 x 32`；解码器连续做 3 次 2 倍上采样，精准还原回 `256 x 256`。
+2. **全程固定 64 通道宽度**：标准 SD VAE 通道数会一路翻倍至 128、256、512，参数量超过 80M。TAESD 全程保持 64 通道宽度，靠连续堆叠 3 个三层卷积 `Block` 补偿表达能力，从而将参数量压到 2.45M。
+3. **为什么解码器用 `Upsample + conv3x3`，而不用转置卷积 `ConvTranspose2d`**：经典论文 Deconvolution and Checkerboard Artifacts 指出，转置卷积在卷积核尺寸与步长不整除时容易产生重叠不均，在生成图像表面留下规则网格状的棋盘伪影。先用最近邻插值 `nn.Upsample(scale_factor=2)` 将高宽放大 2 倍，再接标准 `conv3x3` 平滑融合局部像素，能有效消除棋盘效应。
+
+#### 代码实现
+
+```python
+def build_taesd_encoder(latent_channels: int = 4):
+    return nn.Sequential(
+        conv3x3(3, 64),
+        Block(64, 64),
+        conv3x3(64, 64, stride=2, bias=False),
+        Block(64, 64),
+        Block(64, 64),
+        Block(64, 64),
+        conv3x3(64, 64, stride=2, bias=False),
+        Block(64, 64),
+        Block(64, 64),
+        Block(64, 64),
+        conv3x3(64, 64, stride=2, bias=False),
+        Block(64, 64),
+        Block(64, 64),
+        Block(64, 64),
+        conv3x3(64, latent_channels),
+    )
+
+
+def build_taesd_decoder(latent_channels: int = 4):
+    return nn.Sequential(
+        Clamp(),
+        conv3x3(latent_channels, 64),
+        nn.ReLU(),
+        Block(64, 64),
+        Block(64, 64),
+        Block(64, 64),
+        nn.Upsample(scale_factor=2),
+        conv3x3(64, 64, bias=False),
+        Block(64, 64),
+        Block(64, 64),
+        Block(64, 64),
+        nn.Upsample(scale_factor=2),
+        conv3x3(64, 64, bias=False),
+        Block(64, 64),
+        Block(64, 64),
+        Block(64, 64),
+        nn.Upsample(scale_factor=2),
+        conv3x3(64, 64, bias=False),
+        Block(64, 64),
+        conv3x3(64, 3),
+    )
+```
+
+#### 张量维度流转表
+
+以单批 `256 x 256` RGB 图像输入为例，完整编解码尺寸变化如下：
+
+| 阶段 | 子层索引与操作 | 输出张量形状 | 说明 |
+| :--- | :--- | :--- | :--- |
+| 编码入口 | `0`：`conv3x3(3, 64)` + `1`：`Block` | `[B, 64, 256, 256]` | 像素升维至 64 通道 |
+| 第 1 次下采样 | `2`：`conv3x3(..., stride=2)` + `3~5`：3 个 `Block` | `[B, 64, 128, 128]` | 分辨率减半，提取中尺度特征 |
+| 第 2 次下采样 | `6`：`conv3x3(..., stride=2)` + `7~9`：3 个 `Block` | `[B, 64, 64, 64]` | 分辨率再减半 |
+| 第 3 次下采样 | `10`：`conv3x3(..., stride=2)` + `11~13`：3 个 `Block` | `[B, 64, 32, 32]` | 达到 8 倍空间压缩 |
+| 编码输出 | `14`：`conv3x3(64, 4)` | `[B, 4, 32, 32]` | 投影为 4 通道潜变量 |
+| 解码入口 | `0`：`Clamp()` + `1`：`conv3x3(4, 64)` + `2`：`ReLU` + `3~5`：3 个 `Block` | `[B, 64, 32, 32]` | 平滑限幅并还原通道宽度 |
+| 第 1 次上采样 | `6`：`Upsample(2)` + `7`：`conv3x3` + `8~10`：3 个 `Block` | `[B, 64, 64, 64]` | 分辨率放大 2 倍 |
+| 第 2 次上采样 | `11`：`Upsample(2)` + `12`：`conv3x3` + `13~15`：3 个 `Block` | `[B, 64, 128, 128]` | 分辨率放大 2 倍 |
+| 第 3 次上采样 | `16`：`Upsample(2)` + `17`：`conv3x3` + `18`：`Block` | `[B, 64, 256, 256]` | 恢复原始分辨率 |
+| 解码输出 | `19`：`conv3x3(64, 3)` | `[B, 3, 256, 256]` | 投影回 RGB 三通道图像 |
+
+#### 代码解析
+
+- `nn.Sequential` 里的每个子层都会按顺序获得数字索引，例如编码器第 0 层导出后的权重键名为 `taesd_encoder.0.weight`；解码器第 0 层是无参数的 `Clamp()`，所以解码器第一个带权重的层键名为 `taesd_decoder.1.weight`。这一层序与 ComfyUI 内置的 TAESD 加载器完全一致，不能随意增删层。
+- 下采样卷积与上采样后的平滑卷积均设置 `bias=False`，一方面省去冗余偏置项，另一方面严格对齐官方 TAESD 权重结构。
+
+---
+
+### 3.5 TAESD：主类与潜空间统计缩放
+
+这是 `models/taesd.py` 中最核心、也最容易在复现 SD1.5 与 ComfyUI 对接时踩坑的部分。`TAESD` 主类同时封装了**训练期接口**与 **ComfyUI 推理对齐接口**，核心职责是打通三套数值约定：
+
+1. **像素值域约定**：第一阶段训练 TAESD 时，图像张量直接落在 `[0, 1]` 区间；而到了第三阶段训练 UNet 以及 ComfyUI 推理管线中，图像约定落在 `[-1, 1]` 区间。
+2. **SD1.5 潜空间缩放协议**：SD1.5 与 ComfyUI 内部写死了一个经验缩放因子 $s_{\text{sd}} = 0.18215$。管线约定 VAE 编码输出乘以 $s_{\text{sd}}$ 后，送入 UNet 的潜变量应当服从均值 $0$、标准差 $1$ 的标准分布；UNet 去噪结束后，先除以 $s_{\text{sd}}$ 再交还给 VAE 解码。
+3. **自研 TAESD 的分布对齐**：从零训练出来的 `taesd_encoder` 输出的原始潜变量 $z_{\text{raw}}$，其真实均值 $\mu$ 与标准差 $\sigma$ 往往并不严格等于 $0$ 和 $1$，必须通过 `vae_scale` 和 `vae_shift` 两个统计参数做一次线性映射，让它无痛接入 SD1.5 协议。
+
+#### 统计缩放的数学推导
+
+设第一阶段训练完成后，在训练集上统计得到原始潜变量 $z_{\text{raw}}$ 的均值为 $\mu$、标准差为 $\sigma$。`set_latent_stats` 按如下公式设定两个统计参数：
+
+$$
+\text{scale} = s_{\text{sd}} \cdot \sigma, \qquad \text{shift} = -\frac{\mu}{\text{scale}} = -\frac{\mu}{s_{\text{sd}} \cdot \sigma}
+$$
+
+**编码链路**：`encode` 方法先将 `[-1, 1]` 图像映射回 `[0, 1]`，编码后再用 `scale` 与 `shift` 做线性变换：
+
+$$
+z_{\text{comfy}} = \frac{z_{\text{raw}}}{\text{scale}} + \text{shift} = \frac{z_{\text{raw}} - \mu}{s_{\text{sd}} \cdot \sigma}
+$$
+
+随后 `train_unet.py` 或 ComfyUI 按照 SD1.5 协议给 $z_{\text{comfy}}$ 乘上 $s_{\text{sd}} = 0.18215$，系数 $s_{\text{sd}}$ 恰好完全抵消：
+
+$$
+z_{\text{unet}} = z_{\text{comfy}} \cdot s_{\text{sd}} = \frac{z_{\text{raw}} - \mu}{\sigma} \sim \mathcal{N}(0, 1)
+$$
+
+**解码链路**：当 UNet 去噪产出标准潜变量 $\hat{z}_{\text{unet}}$ 后，ComfyUI 先将其除以 $s_{\text{sd}}$ 得到 $z_{\text{comfy}} = \hat{z}_{\text{unet}} / s_{\text{sd}}$ 并送入 `decode`：
+
+$$
+\hat{z}_{\text{raw}} = (z_{\text{comfy}} - \text{shift}) \cdot \text{scale} = \left(\frac{\hat{z}_{\text{unet}}}{s_{\text{sd}}} + \frac{\mu}{s_{\text{sd}} \cdot \sigma}\right) \cdot (s_{\text{sd}} \cdot \sigma) = \hat{z}_{\text{unet}} \cdot \sigma + \mu
+$$
+
+刚好把标准分布的去噪结果精确还原回 `taesd_decoder` 训练时熟悉的原始潜空间分布，再经由 `sub(0.5).mul(2.0)` 映射回 `[-1, 1]` 图像空间。
+
+#### 符号定义
+
+1. $s_{\text{sd}}$：SD1.5 官方潜空间缩放常数 `0.18215`。
+2. $\mu, \sigma$：原始编码器在样本上输出潜变量的真实均值与标准差。
+3. $z_{\text{raw}}$：`taesd_encoder` 直接输出的原始潜变量。
+4. $z_{\text{comfy}}$：对外暴露给 ComfyUI VAE 节点的潜变量，乘以 $s_{\text{sd}}$ 即化为标准正态分布。
+
+#### 代码实现
+
+```python
+class TAESD(nn.Module):
+    def __init__(self, latent_channels: int = 4, vae_scale: float = 0.18215, vae_shift: float = 0.0):
+        super().__init__()
+        self.taesd_encoder = build_taesd_encoder(latent_channels)
+        self.taesd_decoder = build_taesd_decoder(latent_channels)
+        self.vae_scale = nn.Parameter(torch.tensor(float(vae_scale)), requires_grad=False)
+        self.vae_shift = nn.Parameter(torch.tensor(float(vae_shift)), requires_grad=False)
+
+    def encode_raw(self, x_01):
+        return self.taesd_encoder(x_01)
+
+    def decode_raw(self, z_enc):
+        return self.taesd_decoder(z_enc)
+
+    def encode(self, x_m11):
+        return (self.taesd_encoder(x_m11 * 0.5 + 0.5) / self.vae_scale) + self.vae_shift
+
+    def decode(self, z_comfy):
+        return self.taesd_decoder((z_comfy - self.vae_shift) * self.vae_scale).sub(0.5).mul(2.0)
+
+    def set_latent_stats(self, mean: float, std: float, sd15_scale: float = 0.18215):
+        scale = sd15_scale * max(std, 1e-6)
+        shift = -mean / scale
+        self.vae_scale.data.fill_(scale)
+        self.vae_shift.data.fill_(shift)
+
+    def forward(self, x_01):
+        z = self.encode_raw(x_01)
+        return self.decode_raw(z), z
+```
+
+#### 代码解析
+
+```python
+self.vae_scale = nn.Parameter(torch.tensor(float(vae_scale)), requires_grad=False)
+self.vae_shift = nn.Parameter(torch.tensor(float(vae_shift)), requires_grad=False)
+```
+
+- 为什么不把 `vae_scale` 和 `vae_shift` 写成普通 Python 浮点数，而要包成 `nn.Parameter` 且设 `requires_grad=False`：
+  1. 包成 `nn.Parameter` 后，它们会自动进入 `state_dict()`，随模型一起写入 `.pt` 与 `.safetensors` 文件；
+  2. 设 `requires_grad=False` 保证它们不参与梯度更新，只由训练后校准函数写入；
+  3. ComfyUI 原生 TAESD 加载器会在权重文件里寻找 `vae_scale` 与 `vae_shift` 这两个精确键名，并直接套用上述缩放公式。
+
+```python
+def encode(self, x_m11):
+    return (self.taesd_encoder(x_m11 * 0.5 + 0.5) / self.vae_scale) + self.vae_shift
+```
+
+- `x_m11 * 0.5 + 0.5`：将输入图像从 `[-1, 1]` 线性映射回 `[0, 1]`。
+- 先除以 `self.vae_scale` 再加上 `self.vae_shift`，输出与 SD1.5 协议对齐的潜变量，形状 `[B, 4, 32, 32]`。
+
+```python
+def decode(self, z_comfy):
+    return self.taesd_decoder((z_comfy - self.vae_shift) * self.vae_scale).sub(0.5).mul(2.0)
+```
+
+- 先执行 `encode` 的严格逆变换 `(z_comfy - self.vae_shift) * self.vae_scale`，送入解码器得到 `[0, 1]` 像素图。
+- `.sub(0.5).mul(2.0)` 等价于 `(y - 0.5) * 2.0`，把像素范围重新映射回 `[-1, 1]`。
+
+```python
+def set_latent_stats(self, mean: float, std: float, sd15_scale: float = 0.18215):
+    scale = sd15_scale * max(std, 1e-6)
+    shift = -mean / scale
+    self.vae_scale.data.fill_(scale)
+    self.vae_shift.data.fill_(shift)
+```
+
+- `max(std, 1e-6)` 防止极端情况下标准差趋近于 $0$ 引发除零错误。
+- `.data.fill_(...)` 在不破坏参数张量引用与设备位置的前提下，原地更新校准后的数值。
+
+```python
+def forward(self, x_01):
+    z = self.encode_raw(x_01)
+    return self.decode_raw(z), z
+```
+
+- 第一阶段训练专用入口：输入 `[0, 1]` 图像，返回重建图像 `decode_raw(z)` 与原始潜变量 `z`，方便训练脚本同时计算像素重建误差与潜变量分布正则项。
