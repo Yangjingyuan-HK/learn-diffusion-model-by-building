@@ -51,8 +51,14 @@ learn-diffusion-model-by-building/
 │   ├── sample_3.png
 │   ├── sample_4.png
 │   ├── sample_5.png
+│   ├── system_training.png
+│   ├── system_inference.png
 │   ├── taesd_arch.png
-│   └── taesd_block.png
+│   ├── taesd_block.png
+│   ├── clip_arch.png
+│   ├── unet_arch.png
+│   ├── unet_resblock.png
+│   └── unet_spatial_transformer.png
 ├── models/
 │   ├── __init__.py
 │   ├── taesd.py
@@ -141,45 +147,17 @@ TAESD、CLIP 与 UNet 在**训练阶段**和**文生图推理阶段**扮演着�
 
 三个模块按依赖顺序依次训练，前两阶段分别打好图像压缩与文本理解的基础，第三阶段将二者冻结并汇聚到 UNet 中完成联合条件去噪训练：
 
-```text
-第一阶段 TAESD 独立训练：建立像素空间与潜空间的双向翻译规则
-  真实人脸图 [B, 3, 256, 256]
-    ──▶ TAESD.encode_raw ──▶ 潜变量 [B, 4, 32, 32] ──▶ TAESD.decode_raw ──▶ 重建图 [B, 3, 256, 256]
-    目标：让重建图逼近原图并使潜变量分布趋近标准正态分布，训完后校准 vae_scale 与 vae_shift
-
-第二阶段 CLIP 独立训练：对齐图像与英文描述的语义空间
-  真实人脸图 [B, 3, 256, 256] ──▶ VisionEncoder ──▶ 图像向量 [B, 768] ──┐
-                                                                        ├──▶ 对比学习损失 InfoNCE
-  英文描述文本                ──▶ CLIPTextModel ──▶ 文本向量 [B, 768] ──┘
-    训练结束后丢弃 VisionEncoder，仅保存 CLIPTextModel
-
-第三阶段 UNet 条件去噪训练：冻结前序模块，在潜空间中学习听懂文字并去噪
-  真实人脸图 [B, 3, 256, 256] ──▶ 冻结 TAESD.encode ──▶ 干净潜变量 [B, 4, 32, 32]
-                                                               │ + 随机高斯噪声
-                                                               ▼
-                                                      加噪潜变量 [B, 4, 32, 32] ──┐
-                                                                                 ├──▶ UNet 预测噪声
-  英文描述文本                ──▶ 冻结 CLIPTextModel ──▶ 文本条件 [B, 77, 768] ───┘
-```
+<p align="center">
+  <img src="./media/system_training.png" width="100%">
+</p>
 
 ### 视角二：ComfyUI 文生图推理阶段的数据流
 
 纯文生图推理的输入只有文字，没有输入图片，因此 **TAESD 的编码器 `encode` 在文生图推理中并不参与计算**，推理链路从潜空间的随机噪声直接出发，最后由 **TAESD 的解码器 `decode`** 将结果还原为可见照片：
 
-```text
-英文提示词 ──▶ CLIPTextModel ──▶ 文本条件特征 [1, 77, 768]
-                                         │ 通过交叉注意力引导画面语义
-                                         ▼
-空 Latent 噪声 [1, 4, 32, 32] ──▶ UNet 在 KSampler 中循环去噪 30 步 ──▶ 干净潜变量 [1, 4, 32, 32]
-  凭空采样的纯随机高斯噪声                                                 4 通道抽象压缩特征，无法直接显示
-                                                                                  │
-                                                                                  ▼
-                                                                            TAESD.decode
-                                                                            8 倍上采样还原像素
-                                                                                  │
-                                                                                  ▼
-                                                                     最终 RGB 人脸图像 [1, 3, 256, 256]
-```
+<p align="center">
+  <img src="./media/system_inference.png" width="100%">
+</p>
 
 三大核心的职责分工由此完全解耦：
 - **CLIP**：负责把自然语言提示词翻译成 `[B, 77, 768]` 语义特征序列，指导画面该生成什么内容。
