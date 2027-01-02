@@ -50,7 +50,9 @@ learn-diffusion-model-by-building/
 │   ├── sample_2.png
 │   ├── sample_3.png
 │   ├── sample_4.png
-│   └── sample_5.png
+│   ├── sample_5.png
+│   ├── taesd_arch.png
+│   └── taesd_block.png
 ├── models/
 │   ├── __init__.py
 │   ├── taesd.py
@@ -130,6 +132,59 @@ learn-diffusion-model-by-building/
   → scripts/export_comfy.py 校验键名并导出 3 个 FP16 safetensors
   → 放入 ComfyUI 对应目录原生推理出图
 ```
+
+## 三大模块的协作关系
+
+TAESD、CLIP 与 UNet 在**训练阶段**和**文生图推理阶段**扮演着截然不同的协作角色，从这两个视角可以清晰看懂三者如何衔接。
+
+### 视角一：训练阶段的三阶段协作
+
+三个模块按依赖顺序依次训练，前两阶段分别打好图像压缩与文本理解的基础，第三阶段将二者冻结并汇聚到 UNet 中完成联合条件去噪训练：
+
+```text
+第一阶段 TAESD 独立训练：建立像素空间与潜空间的双向翻译规则
+  真实人脸图 [B, 3, 256, 256]
+    ──▶ TAESD.encode_raw ──▶ 潜变量 [B, 4, 32, 32] ──▶ TAESD.decode_raw ──▶ 重建图 [B, 3, 256, 256]
+    目标：让重建图逼近原图并使潜变量分布趋近标准正态分布，训完后校准 vae_scale 与 vae_shift
+
+第二阶段 CLIP 独立训练：对齐图像与英文描述的语义空间
+  真实人脸图 [B, 3, 256, 256] ──▶ VisionEncoder ──▶ 图像向量 [B, 768] ──┐
+                                                                        ├──▶ 对比学习损失 InfoNCE
+  英文描述文本                ──▶ CLIPTextModel ──▶ 文本向量 [B, 768] ──┘
+    训练结束后丢弃 VisionEncoder，仅保存 CLIPTextModel
+
+第三阶段 UNet 条件去噪训练：冻结前序模块，在潜空间中学习听懂文字并去噪
+  真实人脸图 [B, 3, 256, 256] ──▶ 冻结 TAESD.encode ──▶ 干净潜变量 [B, 4, 32, 32]
+                                                               │ + 随机高斯噪声
+                                                               ▼
+                                                      加噪潜变量 [B, 4, 32, 32] ──┐
+                                                                                 ├──▶ UNet 预测噪声
+  英文描述文本                ──▶ 冻结 CLIPTextModel ──▶ 文本条件 [B, 77, 768] ───┘
+```
+
+### 视角二：ComfyUI 文生图推理阶段的数据流
+
+纯文生图推理的输入只有文字，没有输入图片，因此 **TAESD 的编码器 `encode` 在文生图推理中并不参与计算**，推理链路从潜空间的随机噪声直接出发，最后由 **TAESD 的解码器 `decode`** 将结果还原为可见照片：
+
+```text
+英文提示词 ──▶ CLIPTextModel ──▶ 文本条件特征 [1, 77, 768]
+                                         │ 通过交叉注意力引导画面语义
+                                         ▼
+空 Latent 噪声 [1, 4, 32, 32] ──▶ UNet 在 KSampler 中循环去噪 30 步 ──▶ 干净潜变量 [1, 4, 32, 32]
+  凭空采样的纯随机高斯噪声                                                 4 通道抽象压缩特征，无法直接显示
+                                                                                  │
+                                                                                  ▼
+                                                                            TAESD.decode
+                                                                            8 倍上采样还原像素
+                                                                                  │
+                                                                                  ▼
+                                                                     最终 RGB 人脸图像 [1, 3, 256, 256]
+```
+
+三大核心的职责分工由此完全解耦：
+- **CLIP**：负责把自然语言提示词翻译成 `[B, 77, 768]` 语义特征序列，指导画面该生成什么内容。
+- **TAESD**：负责像素级压缩与重建的底层工作。其中 `encode` 主要在第三阶段训练 UNet 时把真实照片批量压缩为潜空间教材，同时支持 ComfyUI 图生图工作流；`decode` 在文生图推理的最后一步把 UNet 画出的潜变量冲印为清晰 RGB 图像。
+- **UNet**：彻底摆脱逐像素绘制的高昂计算开销，专注在 `32 x 32 x 4` 极小潜空间中依据文本条件去噪，勾勒人脸五官、发型、表情等高层语义结构。
 
 ## 三大模型参数量与训练总览
 
@@ -247,18 +302,24 @@ python scripts/export_comfy.py
 在 Stable Diffusion 对应的 Latent Diffusion Models 论文中，作者提出了一个核心思想：**不要直接在高分辨率像素空间里做扩散去噪，而是先把图像压缩到低维潜空间，去噪完成后再解码回像素空间**。
 
 以本项目 `256 x 256` 的 RGB 人脸图为例：
-- 像素空间张量形状为 `[B, 3, 256, 256]`，单张图片包含 $3 \times 256 \times 256 = 196{,}608$ 个数值。
+- 像素空间张量形状为 `[B, 3, 256, 256]`，其中 3 个通道对应红、绿、蓝即 RGB 三原色，单张图片包含 $3 \times 256 \times 256 = 196{,}608$ 个数值。
 - 经过 TAESD 8 倍空间压缩后，潜空间张量形状为 `[B, 4, 32, 32]`，单张图片仅包含 $4 \times 32 \times 32 = 4{,}096$ 个数值。
 
-数据量直接压缩了 **48 倍**。更重要的是，UNet 中自注意力的计算复杂度与空间像素数的平方成正比，将边长从 256 降到 32 后，单层注意力计算量可降低 $64^2 = 4096$ 倍。
+压缩后的 4 个通道并非带透明度的 RGBA，也没有人为预设的固定语义，而是神经网络通过端到端重建训练自动学出的 4 维抽象压缩特征：编码器将原图每块 `8 x 8 x 3 = 192` 个像素数值浓缩至潜空间单个坐标上的 4 个浮点数中，把亮度、色调与局部纹理编码在一起，供解码器无损还原。
+
+引入潜空间带来两重决定性收益：数据量直接压缩了 **48 倍**；同时 UNet 内部自注意力的计算复杂度与空间像素数的平方成正比，将特征图边长从 256 降到 32 后，单层注意力计算量可降低 $64^2 = 4096$ 倍，使消费级显卡从零训练成为可能。
 
 原版 SD1.5 使用的 KL-VAE 参数量高达约 83M，还包含概率采样与自注意力层，从零训练成本较高。本项目采用社区广泛使用的轻量替代结构 **TAESD**，即 Tiny AutoEncoder for Stable Diffusion，全网络由纯卷积残差块构成，参数量仅 2.45M，既方便单卡从零快速训练，又能被 ComfyUI 的 `Load VAE` 节点原生识别加载。
+
+<p align="center">
+  <img src="./media/taesd_arch.png" width="100%">
+</p>
 
 ## models/taesd.py
 
 ### 3.1 conv3x3：基础二维卷积封装
 
-二维卷积输出特征图的空间尺寸公式为：
+图像特征在 PyTorch 中以四维张量 `[B, C, H, W]` 表示，其中 `B` 为批次样本数，`C` 为通道数即特征层的厚度，`H` 与 `W` 为特征图的空间高度和宽度。二维卷积操作输出特征图的空间尺寸公式为：
 
 $$
 H_{\text{out}} = \left\lfloor \frac{H_{\text{in}} + 2p - k}{s} \right\rfloor + 1, \quad W_{\text{out}} = \left\lfloor \frac{W_{\text{in}} + 2p - k}{s} \right\rfloor + 1
@@ -266,14 +327,22 @@ $$
 
 #### 符号定义
 
-1. $H_{\text{in}}, W_{\text{in}}$：输入特征图的高和宽。
-2. $k$：卷积核尺寸 `kernel_size`，这里固定为 $3$。
+1. $H_{\text{in}}, W_{\text{in}}$：输入特征图的空间高和宽，代表像素网格的行数与列数，而非通道数。
+2. $k$：卷积核滑动窗口尺寸 `kernel_size`，这里固定为 $3$。
 3. $p$：特征图四周补零圈数 `padding`，这里固定为 $1$。
-4. $s$：卷积核滑动步长 `stride`，默认为 $1$。
+4. $s$：卷积核每次滑动的步长 `stride`，默认为 $1$。
+5. $\lfloor \cdot \rfloor$：向下取整符号，运算结果直接舍去小数部分。
 
 代入 $k = 3, p = 1$ 可得两个高频场景：
-- 当步长 $s = 1$ 时， $H_{\text{out}} = H_{\text{in}}$ ，特征图尺寸**严格保持不变**，用于纯特征提取。
-- 当步长 $s = 2$ 且 $H_{\text{in}}$ 为偶数时， $H_{\text{out}} = H_{\text{in}} / 2$ ，刚好完成一次 **2 倍空间下采样**。
+- 当步长 $s = 1$ 时，$H_{\text{out}} = \lfloor H_{\text{in}} - 1 \rfloor + 1 = H_{\text{in}}$，特征图空间尺寸**严格保持不变**，用于纯特征提取。
+- 当步长 $s = 2$ 且 $H_{\text{in}}$ 为偶数时，公式化为 $\lfloor (H_{\text{in}} - 1) / 2 \rfloor + 1$。以 $H_{\text{in}} = 256$ 为例，先得 $\lfloor 255 / 2 \rfloor + 1 = \lfloor 127.5 \rfloor + 1 = 127 + 1 = 128$，向下取整恰好消去小数部分 $0.5$，实现精确的 **2 倍空间下采样**。
+
+#### 卷积改变通道数与不依赖输入高宽的原理
+
+1. **卷积不写死 $H_{\text{in}}, W_{\text{in}}$ 的原因**：二维卷积核是一个在整张特征图上共享权重的滑动窗口。只要确定窗口尺寸 `kernel_size`、输入通道数 `in_channels` 与输出通道数 `out_channels`，同一组权重就能在 `256 x 256`、`128 x 128` 乃至任意高宽的特征图上从左上角滑动计算到右下角，因此 `nn.Conv2d` 的初始化参数中不需要指定空间尺寸。
+2. **卷积改变通道数的机制**：单个 $3 \times 3$ 卷积核实际上是一个形状为 `[in_channels, 3, 3]` 的三维立体滤波器。每滑动到一个空间位置，它同时覆盖输入张量的全部 `in_channels` 层，将 $C_{\text{in}} \times 3 \times 3$ 个乘积累加并加上偏置，汇总为单个输出数值，滑完全图后产出 **1 张** 新的二维特征图。配备 `out_channels` 个相互独立的立体滤波器并行扫描，并将产出的 `out_channels` 张特征图沿通道维堆叠，输出张量的通道数即变为 `out_channels`。因此 `nn.Conv2d` 内部权重张量的真实形状为 `[out_channels, in_channels, 3, 3]`：
+   - `conv3x3(3, 64)` 使用 64 个形状为 `[3, 3, 3]` 的滤波器，将 3 通道 RGB 图像拓展为 64 通道特征图。
+   - `conv3x3(64, 4)` 使用 4 个形状为 `[64, 3, 3]` 的滤波器，将 64 通道特征图压缩为 4 通道潜变量。
 
 #### 代码实现
 
@@ -288,8 +357,8 @@ def conv3x3(in_channels: int, out_channels: int, **kwargs):
 nn.Conv2d(in_channels, out_channels, kernel_size=3, padding=1, **kwargs)
 ```
 
-- `in_channels` 与 `out_channels`：指定输入与输出的通道数，输入张量形状为 `[B, in_channels, H, W]`，输出为 `[B, out_channels, H_out, W_out]`。其中 `B` 为 batch size，即每批图像数量。
-- `kernel_size=3, padding=1`：统一采用 $3 \times 3$ 卷积核配 1 圈补零，这是现代卷积网络最经典的配置，既能捕捉局部邻域纹理，又方便精确控制分辨率。
+- `in_channels` 与 `out_channels`：指定输入与输出的通道厚度，张量形状由 `[B, in_channels, H, W]` 变换为 `[B, out_channels, H_out, W_out]`。
+- `kernel_size=3, padding=1`：统一采用 $3 \times 3$ 卷积核配 1 圈补零，既能捕捉局部邻域纹理，又方便按步长精确控制分辨率。
 - `**kwargs`：把调用方额外传入的关键字参数原样转发给 `nn.Conv2d`，例如编码器下采样时传入 `stride=2, bias=False`，解码器上采样后传入 `bias=False`。
 
 ---
@@ -307,13 +376,13 @@ TAESD 解码器的第一层就是 `Clamp`，它的职责是把送入解码器的
 1. **贴合标准正态分布区间**：潜变量在理想状态下服从标准正态分布 $\mathcal{N}(0, 1)$，约 99.7% 的正常数值都落在 $[-3, 3]$ 之内。
 2. **正常区间近似恒等**：根据泰勒展开，当 $|u|$ 较小时 $\tanh(u) \approx u$。因此当潜变量数值正常时，有 $3\tanh(x/3) \approx x$，几乎不会扭曲原有特征。
 3. **极端离群值平滑截断**：推理阶段 UNet 偶尔会在局部生成偏大的潜变量噪点，当 $|x| \gg 3$ 时输出平滑趋近于 $\pm 3$，避免解码画面出现刺眼色块或数值溢出。
-4. **为什么不用硬截断 `torch.clamp(x, -3, 3)`**：硬截断在 $|x| > 3$ 处导数直接为 $0$，反向传播时梯度会彻底断流。而软限幅对输入 $x$ 求导可得：
+4. **相比硬截断 `torch.clamp(x, -3, 3)` 的梯度优势**：神经网络训练包含两步核心操作——反向传播 `loss.backward()` 沿微积分链式法则逐层计算损失 $\mathcal{L}$ 对每个可学习权重 $w$ 的偏导数即梯度 $\frac{\partial \mathcal{L}}{\partial w}$，随后优化器 `optimizer.step()` 沿负梯度方向按 $w_{\text{新}} = w_{\text{旧}} - \eta \cdot \frac{\partial \mathcal{L}}{\partial w}$ 更新参数。像 `Clamp`、`ReLU`、`Upsample` 这类算子自身不含可学习权重，不会发生参数更新，但反向传播的梯度必须穿过它们传回前置的编码器卷积层。硬截断在 $|x| > 3$ 处导数为 $0$，会使链式法则乘积直接归零、阻断上游编码器的梯度回传；而软限幅对输入 $x$ 求导可得：
 
 $$
 \frac{d}{dx}\left(3 \cdot \tanh\!\left(\frac{x}{3}\right)\right) = 1 - \tanh^2\!\left(\frac{x}{3}\right) > 0
 $$
 
-它在整个实数域上处处平滑且导数恒正，极端值依然保留微弱梯度，训练更稳定。
+它在整个实数域上处处平滑且导数恒正，极端值依然保留微弱梯度，保证端到端训练的梯度畅通。
 
 #### 代码实现
 
@@ -326,6 +395,12 @@ class Clamp(nn.Module):
 #### 代码解析
 
 ```python
+class Clamp(nn.Module):
+```
+
+- 将这行纯数学变换封装为继承自 `nn.Module` 的类而非普通函数，使其可以直接作为子模块放入下文解码器的 `nn.Sequential` 流水线容器中。
+
+```python
 return torch.tanh(x / 3.0) * 3.0
 ```
 
@@ -336,10 +411,14 @@ return torch.tanh(x / 3.0) * 3.0
 
 ### 3.3 Block：残差卷积块
 
-`Block` 是 TAESD 编解码器中重复堆叠的基本积木，灵感来自 ResNet 残差网络。与标准 ResNet 每个块 2 层卷积不同，TAESD 在主分支中连续堆叠了 **3 层 $3 \times 3$ 卷积**，单个块的感受野更大，同时配合跳跃连接缓解深层网络的梯度消失问题。
+`Block` 是 TAESD 编解码器中重复堆叠的基本积木，源自 ResNet 残差网络思想。与标准 ResNet 每个块 2 层卷积不同，TAESD 在主分支中串行堆叠了 **3 层 $3 \times 3$ 卷积**，数据依次穿过 3 次 $3 \times 3$ 卷积核计算以扩大单个块的感受野，同时在末端引入残差连接缓解深层网络的梯度消失问题。
+
+<p align="center">
+  <img src="./media/taesd_block.png" width="85%">
+</p>
 
 $$
-\mathcal{F}(x) = \text{Conv}_3\Big(\text{ReLU}\big(\text{Conv}_2(\text{ReLU}(\text{Conv}_1(x)))\big)\Big)
+\mathcal{F}(x) = \text{Conv}_{3\times 3}^{(3)}\Big(\text{ReLU}\big(\text{Conv}_{3\times 3}^{(2)}(\text{ReLU}(\text{Conv}_{3\times 3}^{(1)}(x)))\big)\Big)
 $$
 
 $$
@@ -349,8 +428,8 @@ $$
 #### 符号定义
 
 1. $x$：输入特征图，形状为 `[B, in_channels, H, W]`。
-2. $\mathcal{F}(x)$：主分支，由 3 层 $3 \times 3$ 卷积和 2 个 ReLU 激活组成，负责学习输入特征的残差修正量。
-3. $\mathcal{S}(x)$：跳跃连接分支。当输入与输出通道数相等时，$\mathcal{S}(x) = x$ 为恒等映射；当通道数不等时，$\mathcal{S}(x) = W_{1\times 1} * x$ 通过 $1 \times 1$ 卷积调整通道维度。
+2. $\mathcal{F}(x)$：主分支，由 3 层串行的 $3 \times 3$ 卷积 $\text{Conv}_{3\times 3}^{(1)}, \text{Conv}_{3\times 3}^{(2)}, \text{Conv}_{3\times 3}^{(3)}$ 与 2 个 ReLU 激活组成，负责学习输入特征的残差修正量。
+3. $\mathcal{S}(x)$：跳跃连接分支。当输入与输出通道数相等时，$\mathcal{S}(x) = x$ 为恒等映射，将原始输入直通送到终点；当通道数不等时，$\mathcal{S}(x) = W_{1\times 1} * x$ 通过 $1 \times 1$ 卷积调整通道维度。
 4. $y$：主分支与跳跃分支逐元素相加后再经 ReLU 激活的输出，形状为 `[B, out_channels, H, W]`。
 
 #### 代码实现
@@ -389,9 +468,17 @@ self.conv = nn.Sequential(
 )
 ```
 
-- `nn.Sequential` 将 5 个子层按顺序封装成一个整体，前向传播时数据依次流过。
+PyTorch 官方对 `nn.Sequential` 的定义为：
+
+```python
+class torch.nn.Sequential(*args: Module)
+class torch.nn.Sequential(arg: OrderedDict[str, Module])
+```
+
+- `nn.Sequential` 是一个顺序容器类，括号内按执行先后顺序传入任意多个继承自 `nn.Module` 的单输入单输出层对象，例如内置层 `nn.Conv2d`、`nn.ReLU()`、自定义模块 `Clamp()` 与 `Block()`，以及返回层对象的封装函数调用 `conv3x3(...)`；普通纯函数如 `F.relu` 或 `torch.tanh` 不是 `nn.Module` 子类，无法直接放入。
+- `self.conv` 是 `Block` 类的实例属性，在 `__init__` 中把这 5 个层对象按 `"0", "1", "2", "3", "4"` 依次注册打包。调用 `self.conv(x)` 时，容器内部循环执行 `for module in self: x = module(x)`，将上一层的输出自动送入下一层，按顺序穿过全部 5 层。
 - 第一层卷积负责把通道数从 `in_channels` 变换到 `out_channels`，后两层在 `out_channels` 维度上继续提炼空间特征。
-- **为什么最后一层 `conv3x3` 后面不立刻接 ReLU**：如果先过 ReLU，主分支输出全部变为非负数，只能对原特征做「正向叠加」而无法做「负向削减」。保留原始正负号与跳跃分支相加，再由 `self.fuse` 统一激活，表达能力更强。
+- **最后一层卷积后延迟激活的设计**：如果最后一层 `conv3x3` 后面立刻接 ReLU，主分支输出会全部变为非负数，只能对原特征做「正向叠加」而无法做「负向削减」。保留原始正负号与跳跃分支相加，再由 `self.fuse` 统一激活，表达能力更强。
 
 ```python
 self.skip = (
@@ -412,6 +499,8 @@ def forward(self, x):
     return self.fuse(self.conv(x) + self.skip(x))
 ```
 
+`self.conv(x) + self.skip(x)` 即 ResNet 的**残差连接**：输入 `x` 在入口处分叉为两条支路，主路经 3 层卷积学习特征增量 $\mathcal{F}(x)$，跳跃支路将原始特征直通送到终点并与主路相加。这种设计使网络无需从零重新拟合完整特征图，只需学习相对原输入的细微修正，同时在反向传播时为梯度提供直达浅层的无损通路。
+
 执行流程：
 1. 输入 `x` 形状为 `[B, C_in, H, W]`，同时送入主分支 `self.conv(x)` 与跳跃分支 `self.skip(x)`。
 2. 两条分支的输出形状均为 `[B, C_out, H, W]`，执行逐元素相加。
@@ -421,13 +510,13 @@ def forward(self, x):
 
 ### 3.4 build_taesd_encoder 与 build_taesd_decoder：对称编解码器
 
-这两个工厂函数用 `nn.Sequential` 把前面定义好的 `conv3x3`、`Clamp` 与 `Block` 组装成完整的编码器与解码器。
+在 3.1 至 3.3 节定义好基础零件 `conv3x3`、`Clamp` 与标准积木 `Block` 之后，这两个工厂函数借助 `nn.Sequential` 将它们按顺序串联，组装成完整的编码器与解码器两大部件。
 
 #### 结构设计思路
 
 1. **对称的 8 倍空间缩放**：编码器连续做 3 次 2 倍下采样，总缩放倍率为 $2^3 = 8$，将 `256 x 256` 图像压缩到 `32 x 32`；解码器连续做 3 次 2 倍上采样，精准还原回 `256 x 256`。
 2. **全程固定 64 通道宽度**：标准 SD VAE 通道数会一路翻倍至 128、256、512，参数量超过 80M。TAESD 全程保持 64 通道宽度，靠连续堆叠 3 个三层卷积 `Block` 补偿表达能力，从而将参数量压到 2.45M。
-3. **为什么解码器用 `Upsample + conv3x3`，而不用转置卷积 `ConvTranspose2d`**：经典论文 Deconvolution and Checkerboard Artifacts 指出，转置卷积在卷积核尺寸与步长不整除时容易产生重叠不均，在生成图像表面留下规则网格状的棋盘伪影。先用最近邻插值 `nn.Upsample(scale_factor=2)` 将高宽放大 2 倍，再接标准 `conv3x3` 平滑融合局部像素，能有效消除棋盘效应。
+3. **采用 `Upsample + conv3x3` 替代转置卷积 `ConvTranspose2d` 的原因**：经典论文 Deconvolution and Checkerboard Artifacts 指出，转置卷积在卷积核尺寸与步长不整除时容易产生重叠不均，在生成图像表面留下规则网格状的棋盘伪影。先用最近邻插值 `nn.Upsample(scale_factor=2)` 将高宽放大 2 倍，再接标准 `conv3x3` 平滑融合局部像素，能有效消除棋盘效应。
 
 #### 代码实现
 
@@ -503,7 +592,7 @@ def build_taesd_decoder(latent_channels: int = 4):
 
 ### 3.5 TAESD：主类与潜空间统计缩放
 
-这是 `models/taesd.py` 中最核心、也最容易在复现 SD1.5 与 ComfyUI 对接时踩坑的部分。`TAESD` 主类同时封装了**训练期接口**与 **ComfyUI 推理对齐接口**，核心职责是打通三套数值约定：
+在 3.4 节组装出编解码器两大部件的基础上，`TAESD` 主类进一步将它们与 ComfyUI 统计缩放参数及对外接口统一封装为完整的自编码器模块。这是 `models/taesd.py` 中最核心、也最容易在复现 SD1.5 与 ComfyUI 对接时踩坑的部分，它负责打通三套数值约定：
 
 1. **像素值域约定**：第一阶段训练 TAESD 时，图像张量直接落在 `[0, 1]` 区间；而到了第三阶段训练 UNet 以及 ComfyUI 推理管线中，图像约定落在 `[-1, 1]` 区间。
 2. **SD1.5 潜空间缩放协议**：SD1.5 与 ComfyUI 内部写死了一个经验缩放因子 $s_{\text{sd}} = 0.18215$。管线约定 VAE 编码输出乘以 $s_{\text{sd}}$ 后，送入 UNet 的潜变量应当服从均值 $0$、标准差 $1$ 的标准分布；UNet 去噪结束后，先除以 $s_{\text{sd}}$ 再交还给 VAE 解码。
@@ -585,10 +674,11 @@ self.vae_scale = nn.Parameter(torch.tensor(float(vae_scale)), requires_grad=Fals
 self.vae_shift = nn.Parameter(torch.tensor(float(vae_shift)), requires_grad=False)
 ```
 
-- 为什么不把 `vae_scale` 和 `vae_shift` 写成普通 Python 浮点数，而要包成 `nn.Parameter` 且设 `requires_grad=False`：
-  1. 包成 `nn.Parameter` 后，它们会自动进入 `state_dict()`，随模型一起写入 `.pt` 与 `.safetensors` 文件；
-  2. 设 `requires_grad=False` 保证它们不参与梯度更新，只由训练后校准函数写入；
-  3. ComfyUI 原生 TAESD 加载器会在权重文件里寻找 `vae_scale` 与 `vae_shift` 这两个精确键名，并直接套用上述缩放公式。
+- `taesd_encoder` 与 `taesd_decoder` 中的所有 `nn.Conv2d` 权重与偏置默认 `requires_grad=True`，在训练中通过反向传播自动更新。
+- 将 `vae_scale` 和 `vae_shift` 封装为 `requires_grad=False` 的 `nn.Parameter`，而非普通 Python 浮点数，基于三点考量：
+  1. 作为 `nn.Parameter`，它们会自动进入 `state_dict()`，随模型权重一同写入 `.pt` 与 `.safetensors` 文件；
+  2. 设置 `requires_grad=False` 保证它们不参与反向传播梯度更新，仅由训练结束后的统计校准公式精确写入；
+  3. ComfyUI 原生 TAESD 加载器会在权重文件中直接读取 `vae_scale` 与 `vae_shift` 这两个精确键名，并套用上述缩放公式。
 
 ```python
 def encode(self, x_m11):
